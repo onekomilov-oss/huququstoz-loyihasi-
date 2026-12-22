@@ -506,19 +506,20 @@ async function startQuiz(chatId, quizId, chatType = "private", user = null) {
   await sbUpdate("quiz_sessions", `chat_id=eq.${chatId}&status=in.(waiting,active)`, { status: "finished" });
 
   if (chatType === "group" || chatType === "supergroup") {
+    const starterId = user?.id ? Number(user.id) : 0;
     const sess = await sbInsert("quiz_sessions", {
       quiz_id: quizId,
       chat_id: chatId,
       chat_type: chatType,
       current_index: 0,
-      scores: {},
+      scores: starterId ? { _starter_id: starterId } : {},
       status: "waiting",
     });
     const sessId = Array.isArray(sess) && sess[0] ? Number(sess[0].id) : 0;
     await tgSend(
       chatId,
       `🎯 <b>${quizSet.title}</b>\n❓ Savollar: ${rawQuestions.length} ta | ⏱ Vaqt: ${quizSet.time_limit} s\n\n` +
-        `Ishtirokchilar <b>«Men tayyorman»</b> tugmasini bosing. Boshlash uchun <b>«Boshlash»</b> ni bosing.`,
+        `Ishtirokchilar <b>«Men tayyorman»</b> tugmasini bosing — <b>2 kishi</b> qo‘shilsa avtomatik boshlanadi yoki testni yuborgan kishi <b>«Boshlash»</b> tugmasini bosib darhol boshlashi mumkin.`,
       {
         inline_keyboard: [
           [{ text: "🙋 Men tayyorman", callback_data: `quiz:ready:${sessId}` }],
@@ -585,14 +586,8 @@ async function sendQuestionPoll(session, quizSet) {
     status: "active",
   });
 
-  if (session.chat_type === "group" || session.chat_type === "supergroup") {
-    await tgSend(chatId, `⏱ <b>${idx + 1}/${total}-savol</b> uchun ${timeLimit} soniya berildi.`, {
-      inline_keyboard: [
-        [{ text: "Keyingi savol ➡️", callback_data: `quiz:next:${sessId}` }],
-        [{ text: "🛑 Yakunlash", callback_data: `quiz:stop:${sessId}` }],
-      ],
-    });
-  }
+  // Guruhda ham "Keyingi savol" tugmasi chiqmaydi — open_period tugaganda
+  // Telegram update.poll (is_closed=true) yuboradi va handlePollClosed keyingi savolni avtomatik ochadi.
 }
 
 async function handlePollAnswer(update) {
@@ -618,7 +613,9 @@ async function handlePollAnswer(update) {
   const q = questions[idx];
   const isCorrect = Number(optionIds[0]) === Number(q.correct_option_id);
   const uidStr = String(user.id);
-  const fullName = [user.first_name || "", user.last_name || ""].filter(Boolean).join(" ").trim() || "Ishtirokchi";
+  const fullName = user.username
+    ? `@${user.username}`
+    : [user.first_name || "", user.last_name || ""].filter(Boolean).join(" ").trim() || "Ishtirokchi";
   const entry = scores[uidStr] || { name: fullName, correct: 0, wrong: 0, total_time: 0 };
   entry.name = fullName;
 
@@ -643,6 +640,44 @@ async function handlePollAnswer(update) {
   }
 }
 
+function formatDurationUz(totalSeconds) {
+  const sec = Math.max(0, Number(totalSeconds || 0));
+  if (sec >= 60) {
+    const mins = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return rem > 0 ? `${mins} daqiqa ${rem} soniya` : `${mins} daqiqa`;
+  }
+  const rounded = Number.isInteger(sec) ? String(sec) : sec.toFixed(1).replace(/\.0$/, "");
+  return `${rounded} soniya`;
+}
+
+async function handlePollClosed(update) {
+  const poll = update.poll || {};
+  if (!poll.id || !poll.is_closed) return;
+
+  const sessions = await sbSelect(
+    "quiz_sessions",
+    `active_poll_id=eq.${encodeURIComponent(poll.id)}&status=eq.active`
+  );
+  if (sessions.length === 0) return;
+
+  const session = sessions[0];
+  // Shaxsiy chatda poll_answer allaqachon keyingi savolni yuboradi
+  if (session.chat_type === "private") return;
+
+  const sessId = Number(session.id);
+  const nextIdx = Number(session.current_index || 0) + 1;
+  await sbUpdate("quiz_sessions", `id=eq.${sessId}`, {
+    current_index: nextIdx,
+    active_poll_id: null,
+  });
+  session.current_index = nextIdx;
+  session.active_poll_id = null;
+
+  const qSets = await sbSelect("quiz_sets", `id=eq.${session.quiz_id}`);
+  if (qSets[0]) await sendQuestionPoll(session, qSets[0]);
+}
+
 async function finishSession(session, quizSet = null) {
   const sessId = Number(session.id);
   const chatId = Number(session.chat_id);
@@ -653,26 +688,32 @@ async function finishSession(session, quizSet = null) {
 
   const title = quizSet ? quizSet.title : `Quiz #${quizId}`;
   const participants = Object.entries(scores)
-    .filter(([k, v]) => k !== "_order" && v && typeof v === "object")
+    .filter(([k, v]) => !k.startsWith("_") && v && typeof v === "object")
     .map(([, v]) => v)
     .sort((a, b) => Number(b.correct || 0) - Number(a.correct || 0) || Number(a.total_time || 0) - Number(b.total_time || 0));
 
   const top10 = participants.slice(0, 10);
+  const totalQuestions = Array.isArray(scores._order) ? scores._order.length : 0;
   const medals = ["🥇", "🥈", "🥉"];
-  const lines = [`🏁 <b>Quiz yakunlandi!</b>`, `📌 <b>${title}</b>`, "", "🏆 <b>Natijalar (TOP-10):</b>"];
+  const lines = [
+    `🏁 “${title}” testi yakunlandi!`,
+    "",
+    `${totalQuestions} ta savolga javob berildi`,
+    "",
+  ];
 
   if (top10.length === 0) {
     lines.push("Hali javoblar qayd etilmagan.");
   } else {
     top10.forEach((p, i) => {
-      const badge = i < 3 ? medals[i] : `${i + 1}.`;
-      lines.push(
-        `${badge} ${p.name || "Foydalanuvchi"} — ✅ ${Number(p.correct || 0)} | ❌ ${Number(p.wrong || 0)} | ⏱ ${Number(
-          p.total_time || 0
-        ).toFixed(1)} s`
-      );
+      const badge = i < 3 ? medals[i] : `  ${i + 1}. `;
+      const c = Number(p.correct || 0);
+      const tStr = formatDurationUz(p.total_time || 0);
+      lines.push(`${badge} ${p.name || "Foydalanuvchi"} – ${c} (${tStr})`);
     });
   }
+
+  lines.push("", "🏆 Gʻoliblarni tabriklaymiz!");
 
   const footerText = (await getSetting("footer_promo_text", DEFAULT_FOOTER_TEXT)) || DEFAULT_FOOTER_TEXT;
   const footerUrl = (await getSetting("footer_promo_url", DEFAULT_FOOTER_URL)) || DEFAULT_FOOTER_URL;
@@ -958,9 +999,11 @@ async function handleCallback(update) {
   const userId = Number(user.id || 0);
 
   await ensureUser(user);
-  await tgAnswerCb(cb.id);
   const parts = data.split(":");
   const action = parts[1] || "menu";
+  if (!["go", "next", "stop"].includes(action)) {
+    await tgAnswerCb(cb.id);
+  }
 
   if (action === "menu") return sendUserMenu(chatId, userId, messageId);
   if (action === "new") return promptNewQuiz(chatId, userId);
@@ -1024,17 +1067,40 @@ async function handleCallback(update) {
     return showMyQuizzes(chatId, userId, 0, messageId);
   }
 
+  const isSessionOwner = (sess) => {
+    const starterId = Number(sess?.scores?._starter_id || 0);
+    return isAdmin(userId) || (starterId > 0 && starterId === userId);
+  };
+
   if (action === "ready" && parts[2]) {
     const sessId = Number(parts[2]);
     const sessions = await sbSelect("quiz_sessions", `id=eq.${sessId}&status=eq.waiting`);
     if (sessions[0]) {
-      const scores = { ...(sessions[0].scores || {}) };
+      const sess = sessions[0];
+      const scores = { ...(sess.scores || {}) };
       const uidStr = String(userId);
       if (!scores[uidStr]) {
-        const name = [user.first_name || "", user.last_name || ""].filter(Boolean).join(" ").trim() || "Ishtirokchi";
+        const name = user.username
+          ? `@${user.username}`
+          : [user.first_name || "", user.last_name || ""].filter(Boolean).join(" ").trim() || "Ishtirokchi";
         scores[uidStr] = { name, correct: 0, wrong: 0, total_time: 0 };
+        const readyCount = Object.keys(scores).filter((k) => !k.startsWith("_")).length;
         await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { scores });
-        await tgSend(chatId, `✅ <b>${name}</b> bellashuvga qo‘shildi!`);
+        await tgSend(chatId, `✅ <b>${name}</b> bellashuvga qo‘shildi! (${readyCount}/2)`);
+
+        // 2 ta ishtirokchi tayyor bo‘lsa — avtomatik boshlash
+        if (readyCount >= 2) {
+          const qSets = await sbSelect("quiz_sets", `id=eq.${sess.quiz_id}`);
+          const rawQs = await sbSelect("quiz_questions", `quiz_id=eq.${sess.quiz_id}&order=order_num.asc`);
+          if (qSets[0] && rawQs.length > 0) {
+            scores._order = prepareQuestions(qSets[0], rawQs);
+            await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { scores, status: "active", current_index: 0 });
+            sess.scores = scores;
+            sess.current_index = 0;
+            await tgSend(chatId, "🚀 <b>2 kishi tayyor bo‘ldi — quiz avtomatik boshlandi!</b>");
+            await sendQuestionPoll(sess, qSets[0]);
+          }
+        }
       }
     }
     return;
@@ -1043,17 +1109,28 @@ async function handleCallback(update) {
   if (action === "go" && parts[2]) {
     const sessId = Number(parts[2]);
     const sessions = await sbSelect("quiz_sessions", `id=eq.${sessId}&status=eq.waiting`);
-    if (sessions[0]) {
-      const sess = sessions[0];
-      const qSets = await sbSelect("quiz_sets", `id=eq.${sess.quiz_id}`);
-      const rawQs = await sbSelect("quiz_questions", `quiz_id=eq.${sess.quiz_id}&order=order_num.asc`);
-      if (qSets[0] && rawQs.length > 0) {
-        const scores = { ...(sess.scores || {}), _order: prepareQuestions(qSets[0], rawQs) };
-        await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { scores, status: "active", current_index: 0 });
-        sess.scores = scores;
-        sess.current_index = 0;
-        await sendQuestionPoll(sess, qSets[0]);
-      }
+    if (!sessions[0]) {
+      await tgAnswerCb(cb.id, "Bu quiz allaqachon boshlangan yoki tugagan.");
+      return;
+    }
+    const sess = sessions[0];
+    if (!isSessionOwner(sess)) {
+      await tgAnswerCb(
+        cb.id,
+        "⚠️ Boshlash tugmasini faqat testni yuborgan kishi bosa oladi (yoki 2 kishi tayyor bo‘lsa avtomatik boshlanadi).",
+        true
+      );
+      return;
+    }
+    await tgAnswerCb(cb.id, "Quiz boshlanmoqda!");
+    const qSets = await sbSelect("quiz_sets", `id=eq.${sess.quiz_id}`);
+    const rawQs = await sbSelect("quiz_questions", `quiz_id=eq.${sess.quiz_id}&order=order_num.asc`);
+    if (qSets[0] && rawQs.length > 0) {
+      const scores = { ...(sess.scores || {}), _order: prepareQuestions(qSets[0], rawQs) };
+      await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { scores, status: "active", current_index: 0 });
+      sess.scores = scores;
+      sess.current_index = 0;
+      await sendQuestionPoll(sess, qSets[0]);
     }
     return;
   }
@@ -1061,24 +1138,38 @@ async function handleCallback(update) {
   if (action === "next" && parts[2]) {
     const sessId = Number(parts[2]);
     const sessions = await sbSelect("quiz_sessions", `id=eq.${sessId}&status=eq.active`);
-    if (sessions[0]) {
-      const sess = sessions[0];
-      const nextIdx = Number(sess.current_index || 0) + 1;
-      await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { current_index: nextIdx });
-      sess.current_index = nextIdx;
-      const qSets = await sbSelect("quiz_sets", `id=eq.${sess.quiz_id}`);
-      if (qSets[0]) await sendQuestionPoll(sess, qSets[0]);
+    if (!sessions[0]) {
+      await tgAnswerCb(cb.id, "Bu savol allaqachon yopilgan.");
+      return;
     }
+    const sess = sessions[0];
+    if (!isSessionOwner(sess)) {
+      await tgAnswerCb(cb.id, "⚠️ Keyingi savolga faqat testni yuborgan kishi o‘ta oladi.", true);
+      return;
+    }
+    await tgAnswerCb(cb.id);
+    const nextIdx = Number(sess.current_index || 0) + 1;
+    await sbUpdate("quiz_sessions", `id=eq.${sessId}`, { current_index: nextIdx });
+    sess.current_index = nextIdx;
+    const qSets = await sbSelect("quiz_sets", `id=eq.${sess.quiz_id}`);
+    if (qSets[0]) await sendQuestionPoll(sess, qSets[0]);
     return;
   }
 
   if (action === "stop" && parts[2]) {
     const sessId = Number(parts[2]);
     const sessions = await sbSelect("quiz_sessions", `id=eq.${sessId}&status=in.(waiting,active)`);
-    if (sessions[0]) {
-      const qSets = await sbSelect("quiz_sets", `id=eq.${sessions[0].quiz_id}`);
-      await finishSession(sessions[0], qSets[0] || null);
+    if (!sessions[0]) {
+      await tgAnswerCb(cb.id, "Bu quiz allaqachon tugagan.");
+      return;
     }
+    if (!isSessionOwner(sessions[0])) {
+      await tgAnswerCb(cb.id, "⚠️ Testni faqat uni yuborgan kishi yakunlashi mumkin.", true);
+      return;
+    }
+    await tgAnswerCb(cb.id);
+    const qSets = await sbSelect("quiz_sets", `id=eq.${sessions[0].quiz_id}`);
+    await finishSession(sessions[0], qSets[0] || null);
     return;
   }
 
@@ -1303,6 +1394,7 @@ async function handleMessage(update) {
 }
 
 export {
+  handlePollClosed,
   handlePollAnswer,
   handleCallback,
   handleMessage,
