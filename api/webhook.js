@@ -1,4 +1,5 @@
 import {
+  handlePollClosed,
   handlePollAnswer,
   handleCallback,
   handleMessage,
@@ -77,7 +78,13 @@ export default async function handler(req, res) {
   }
 
   try {
-    // 1. Quiz poll javobi kelganda
+    // 1. Quiz poll taymeri tugab yopilganda (guruhda avtomatik keyingi savol)
+    if (update.poll && update.poll.is_closed) {
+      await handlePollClosed(update);
+      return res.status(200).send("OK");
+    }
+
+    // 1b. Quiz poll javobi kelganda
     if (update.poll_answer) {
       await handlePollAnswer(update);
       return res.status(200).send("OK");
