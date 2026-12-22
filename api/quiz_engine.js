@@ -20,7 +20,8 @@ const DEFAULT_FOOTER_TEXT =
   "⚖️ Huquqshunoslik bo‘yicha bepul qo‘llanmalar, yangi testlar va muhim qonun tahlillari uchun kanalimizga obuna bo‘ling:\n" +
   "👉 @huququstoz — huquq yo‘lidagi do‘stingiz!";
 const DEFAULT_FOOTER_URL = "https://t.me/huququstoz";
-const BROADCAST_BATCH_SIZE = 25;
+const BROADCAST_BATCH_SIZE = 60;
+const BROADCAST_CONCURRENCY = 20;
 const EFFECT_CONFETTI = "5046509860389126442"; // 🎉 Telegram confetti effekti (faqat private chat)
 const EFFECT_FIRE = "5104841245755180586"; // 🔥 Olov effekti (100% natija uchun)
 
@@ -947,12 +948,20 @@ async function sendBroadcastBatch(chatId, userId, offset = 0, messageId = null) 
     hasMore = batch.length === BROADCAST_BATCH_SIZE;
   }
 
-  for (const cid of batch) {
-    const payload = { chat_id: cid, from_chat_id: fromChatId, message_id: srcMsgId };
-    if (replyMarkup) payload.reply_markup = replyMarkup;
-    const res = await tgCall("copyMessage", payload);
-    if (res.ok) sentOk += 1;
-    else sentFail += 1;
+  // Parallel sub-to'lqinlar (har biri 20 tadan) — ketma-ket yuborishga qaraganda 5–8x tezroq
+  for (let i = 0; i < batch.length; i += BROADCAST_CONCURRENCY) {
+    const chunk = batch.slice(i, i + BROADCAST_CONCURRENCY);
+    const results = await Promise.allSettled(
+      chunk.map((cid) => {
+        const payload = { chat_id: cid, from_chat_id: fromChatId, message_id: srcMsgId };
+        if (replyMarkup) payload.reply_markup = replyMarkup;
+        return tgCall("copyMessage", payload);
+      })
+    );
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value?.ok) sentOk += 1;
+      else sentFail += 1;
+    }
   }
 
   if (hasMore) {
