@@ -338,7 +338,7 @@ async function promptNewQuiz(chatId, userId) {
     "Izoh: Konstitutsiya 1992-yil 8-dekabrda qabul qilingan.";
   await tgSend(
     chatId,
-    `📄 <b>Yangi quiz yaratish</b>\n\nSavollar yozilgan <code>.txt</code> faylni yuboring.\n\n` +
+    `📄 <b>Yangi quiz yaratish</b>\n\nSavollar yozilgan <code>.txt</code> faylni yuboring <b>yoki</b> matnini to‘g‘ridan-to‘g‘ri shu yerga tashlang.\n\n` +
       `<b>Namuna format:</b>\n<pre>${sample}</pre>\n` +
       `<i>To‘g‘ri javob oxiriga <b>*</b> yoki <b>+</b> qo‘ying. Izoh qatori ixtiyoriy.</i>`
   );
@@ -1196,6 +1196,20 @@ async function handleMessage(update) {
 
   const fsm = await getFsm(userId);
   if (!fsm) return false;
+
+  if (fsm.step === "await_txt" && text && !text.startsWith("/")) {
+    const { questions, errors } = parseQuizTxt(text);
+    if (errors.length > 0) {
+      await tgSend(chatId, formatParseErrors(errors));
+      return true;
+    }
+    await setFsm(userId, { step: "await_title", questions });
+    await tgSend(
+      chatId,
+      `✅ <b>${questions.length} ta savol topildi!</b>\n\n1/3. Endi <b>quiz nomini</b> yuboring (masalan: <i>Konstitutsiyaviy huquq #1</i>):`
+    );
+    return true;
+  }
 
   if (fsm.step === "await_title" && text) {
     fsm.title = text.slice(0, 120);
