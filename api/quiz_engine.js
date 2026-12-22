@@ -33,6 +33,15 @@ function env(name, fallback = "") {
   return String(process.env[name] || fallback).trim();
 }
 
+
+function buildShareUrl(quizId, title = "") {
+  const link = `https://t.me/${botUsername()}?start=quiz_${quizId}`;
+  const shareText = title
+    ? `🎯 "${title}" testini yechib ko‘ring!`
+    : "🎯 Yangi huquqiy testni yechib ko‘ring!";
+  return `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(shareText)}`;
+}
+
 function botUsername() {
   return env("BOT_USERNAME", "huquqmindBot").replace(/^@/, "");
 }
@@ -438,7 +447,7 @@ async function saveQuizFromFsm(chatId, userId, shuffleMode, messageId = null) {
     inline_keyboard: [
       [{ text: "▶️ Shu yerda boshlash", callback_data: `quiz:start:${quizId}` }],
       [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
-      [{ text: "🔗 Ulashish havolasi", url: `https://t.me/${botU}?start=quiz_${quizId}` }],
+      [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, title) }],
       [{ text: "📂 Mening quizlarim", callback_data: "quiz:my:0" }],
     ],
   };
@@ -478,6 +487,40 @@ function prepareQuestions(quizSet, rawQuestions) {
       correct_option_id: correctId,
       explanation: q.explanation || "",
     };
+  });
+}
+
+async function showQuizIntro(chatId, quizId, user = null) {
+  if (user) {
+    const uRow = await ensureUser(user);
+    if (uRow.is_banned) {
+      await tgSend(chatId, "⛔ Sizning hisobingiz bloklangan.");
+      return;
+    }
+    if (!(await checkRequiredChannel(Number(user.id), chatId))) return;
+  }
+
+  const qSets = await sbSelect("quiz_sets", `id=eq.${quizId}&is_active=eq.true`);
+  if (qSets.length === 0) {
+    await tgSend(chatId, "❌ Quiz topilmadi yoki o‘chirilgan.");
+    return;
+  }
+  const q = qSets[0];
+  const rawQuestions = await sbSelect("quiz_questions", `quiz_id=eq.${quizId}&select=id`);
+  const botU = botUsername();
+
+  const text =
+    `🎯 <b>${q.title}</b>\n\n` +
+    `❓ <b>Savollar soni:</b> ${rawQuestions.length} ta\n` +
+    `⏱ <b>Vaqt limiti:</b> har bir savolga ${q.time_limit} soniya\n\n` +
+    `Qanday boshlamoqchisiz?`;
+
+  await tgSend(chatId, text, {
+    inline_keyboard: [
+      [{ text: "▶️ O‘zi ishlash", callback_data: `quiz:start:${quizId}` }],
+      [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
+      [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, q.title) }],
+    ],
   });
 }
 
@@ -801,7 +844,7 @@ async function showQuizDetail(chatId, userId, quizId, messageId = null) {
   const kbRows = [
     [{ text: "▶️ Shu yerda boshlash", callback_data: `quiz:start:${quizId}` }],
     [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
-    [{ text: "🔗 Ulashish havolasi", url: `https://t.me/${botU}?start=quiz_${quizId}` }],
+    [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, q.title) }],
   ];
   if (isOwner) {
     kbRows.push([
@@ -1267,7 +1310,11 @@ async function handleMessage(update) {
     await ensureUser(user);
     const qidStr = text.split("quiz_")[1]?.trim() || "";
     if (/^\d+$/.test(qidStr)) {
-      await startQuiz(chatId, Number(qidStr), chatType, user);
+      if (chatType === "private") {
+        await showQuizIntro(chatId, Number(qidStr), user);
+      } else {
+        await startQuiz(chatId, Number(qidStr), chatType, user);
+      }
       return true;
     }
   }
