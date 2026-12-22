@@ -443,14 +443,16 @@ async function saveQuizFromFsm(chatId, userId, shuffleMode, messageId = null) {
     `⏱ <b>Vaqt limiti:</b> ${timeLimit} soniya\n` +
     `🔀 <b>Aralashtirish:</b> ${shuffleLabel}\n` +
     `🆔 <b>ID:</b> <code>${quizId}</code>`;
-  const kb = {
-    inline_keyboard: [
-      [{ text: "▶️ Shu yerda boshlash", callback_data: `quiz:start:${quizId}` }],
-      [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
-      [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, title) }],
-      [{ text: "📂 Mening quizlarim", callback_data: "quiz:my:0" }],
-    ],
-  };
+  const kbRows = [
+    [{ text: "▶️ Shu yerda boshlash", callback_data: `quiz:start:${quizId}` }],
+    [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
+    [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, title) }],
+  ];
+  if (isAdmin(userId)) {
+    kbRows.push([{ text: "📢 Kanalga joylash", callback_data: `quiz:postch:${quizId}` }]);
+  }
+  kbRows.push([{ text: "📂 Mening quizlarim", callback_data: "quiz:my:0" }]);
+  const kb = { inline_keyboard: kbRows };
   if (messageId) {
     await tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
   }
@@ -488,6 +490,45 @@ function prepareQuestions(quizSet, rawQuestions) {
       explanation: q.explanation || "",
     };
   });
+}
+
+async function postQuizToChannel(chatId, userId, quizId) {
+  if (!isAdmin(userId)) {
+    await tgSend(chatId, "⛔ Kanalga joylash faqat adminlar uchun.");
+    return;
+  }
+  const qSets = await sbSelect("quiz_sets", `id=eq.${quizId}&is_active=eq.true`);
+  if (qSets.length === 0) {
+    await tgSend(chatId, "❌ Quiz topilmadi.");
+    return;
+  }
+  const q = qSets[0];
+  const rawQuestions = await sbSelect("quiz_questions", `quiz_id=eq.${quizId}&select=id`);
+  const botU = botUsername();
+  const channel = (await getSetting("required_channel", "@huququstoz")).trim() || "@huququstoz";
+
+  const postText =
+    `🎯 <b>${q.title}</b>\n\n` +
+    `❓ <b>Savollar soni:</b> ${rawQuestions.length} ta\n` +
+    `⏱ <b>Vaqt limiti:</b> har bir savolga ${q.time_limit} soniya\n\n` +
+    `Qanday boshlamoqchisiz?`;
+
+  const res = await tgSend(channel, postText, {
+    inline_keyboard: [
+      [{ text: "▶️ O‘zi ishlash", url: `https://t.me/${botU}?start=quiz_${quizId}` }],
+      [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
+      [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, q.title) }],
+    ],
+  });
+
+  if (res.ok) {
+    await tgSend(chatId, `✅ Test tugmalari bilan <b>${channel}</b> kanaliga joylandi!`);
+  } else {
+    await tgSend(
+      chatId,
+      `❌ Kanalga joylashda xatolik: <code>${res.description || "bot kanalda admin ekanini tekshiring"}</code>`
+    );
+  }
 }
 
 async function showQuizIntro(chatId, quizId, user = null) {
@@ -846,6 +887,9 @@ async function showQuizDetail(chatId, userId, quizId, messageId = null) {
     [{ text: "👥 Guruhda boshlash", url: `https://t.me/${botU}?startgroup=quiz_${quizId}` }],
     [{ text: "🔗 Ulashish havolasi", url: buildShareUrl(quizId, q.title) }],
   ];
+  if (isAdmin(userId)) {
+    kbRows.push([{ text: "📢 Kanalga joylash", callback_data: `quiz:postch:${quizId}` }]);
+  }
   if (isOwner) {
     kbRows.push([
       { text: "⏱ Vaqtni o‘zgartirish", callback_data: `quiz:edittime:${quizId}` },
@@ -1085,6 +1129,7 @@ async function handleCallback(update) {
 
   if (action === "shuffle" && parts[2]) return saveQuizFromFsm(chatId, userId, parts[2], messageId);
   if (action === "start" && parts[2]) return startQuiz(chatId, Number(parts[2]), chatType, user);
+  if (action === "postch" && parts[2]) return postQuizToChannel(chatId, userId, Number(parts[2]));
 
   if (action === "edittime" && parts[2]) {
     const qid = Number(parts[2]);
