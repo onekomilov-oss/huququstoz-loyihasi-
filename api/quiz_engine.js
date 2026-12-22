@@ -21,6 +21,8 @@ const DEFAULT_FOOTER_TEXT =
   "👉 @huququstoz — huquq yo‘lidagi do‘stingiz!";
 const DEFAULT_FOOTER_URL = "https://t.me/huququstoz";
 const BROADCAST_BATCH_SIZE = 25;
+const EFFECT_CONFETTI = "5046509860389126442"; // 🎉 Telegram confetti effekti (faqat private chat)
+const EFFECT_FIRE = "5104841245755180586"; // 🔥 Olov effekti (100% natija uchun)
 
 // =============================================================================
 // ENV HELPERS
@@ -81,7 +83,7 @@ async function tgDownloadFile(fileId) {
   }
 }
 
-function tgSend(chatId, text, replyMarkup = null) {
+function tgSend(chatId, text, replyMarkup = null, messageEffectId = null) {
   const payload = {
     chat_id: chatId,
     text,
@@ -89,6 +91,9 @@ function tgSend(chatId, text, replyMarkup = null) {
     disable_web_page_preview: true,
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
+  if (messageEffectId && Number(chatId) > 0) {
+    payload.message_effect_id = messageEffectId;
+  }
   return tgCall("sendMessage", payload);
 }
 
@@ -119,12 +124,16 @@ function tgAnswerCb(callbackId, text = "", showAlert = false) {
 
 function sbHeaders(prefer = "return=representation") {
   const key = env("SUPABASE_KEY") || env("SUPABASE_SERVICE_ROLE_KEY");
-  return {
+  const headers = {
     "Content-Type": "application/json",
     apikey: key,
-    Authorization: `Bearer ${key}`,
     Prefer: prefer,
   };
+  // Yangi Supabase sb_secret_/sb_publishable_ kalitlari JWT emas — faqat apikey bilan yuboriladi.
+  if (key && !key.startsWith("sb_")) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
 }
 
 function sbBase() {
@@ -151,7 +160,11 @@ async function sbInsert(table, body) {
       headers: sbHeaders("return=representation"),
       body: JSON.stringify(body),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error(`Supabase INSERT ${table} failed:`, res.status, errBody);
+      return null;
+    }
     return await res.json();
   } catch {
     return null;
@@ -166,7 +179,11 @@ async function sbUpsert(table, body, onConflict) {
       headers: sbHeaders("resolution=merge-duplicates,return=representation"),
       body: JSON.stringify(body),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error(`Supabase INSERT ${table} failed:`, res.status, errBody);
+      return null;
+    }
     return await res.json();
   } catch {
     return null;
@@ -181,7 +198,11 @@ async function sbUpdate(table, query, values) {
       headers: sbHeaders("return=representation"),
       body: JSON.stringify(values),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error(`Supabase INSERT ${table} failed:`, res.status, errBody);
+      return null;
+    }
     return await res.json();
   } catch {
     return null;
@@ -420,7 +441,10 @@ async function saveQuizFromFsm(chatId, userId, shuffleMode, messageId = null) {
       [{ text: "📂 Mening quizlarim", callback_data: "quiz:my:0" }],
     ],
   };
-  return messageId ? tgEdit(chatId, messageId, text, kb) : tgSend(chatId, text, kb);
+  if (messageId) {
+    await tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
+  }
+  return tgSend(chatId, text, kb, EFFECT_CONFETTI);
 }
 
 // =============================================================================
@@ -654,12 +678,22 @@ async function finishSession(session, quizSet = null) {
   const footerUrl = (await getSetting("footer_promo_url", DEFAULT_FOOTER_URL)) || DEFAULT_FOOTER_URL;
   lines.push("", footerText);
 
-  await tgSend(chatId, lines.join("\n"), {
-    inline_keyboard: [
-      [{ text: "📢 @huququstoz kanaliga obuna bo‘lish", url: footerUrl }],
-      [{ text: "🔄 Qayta yechish", callback_data: `quiz:start:${quizId}` }],
-    ],
-  });
+  const isPrivate = session.chat_type === "private" || Number(chatId) > 0;
+  const top = top10[0];
+  const isPerfect = top && Number(top.correct || 0) > 0 && Number(top.wrong || 0) === 0;
+  const finishEffect = isPrivate ? (isPerfect ? EFFECT_FIRE : EFFECT_CONFETTI) : null;
+
+  await tgSend(
+    chatId,
+    lines.join("\n"),
+    {
+      inline_keyboard: [
+        [{ text: "📢 @huququstoz kanaliga obuna bo‘lish", url: footerUrl }],
+        [{ text: "🔄 Qayta yechish", callback_data: `quiz:start:${quizId}` }],
+      ],
+    },
+    finishEffect
+  );
 }
 
 async function stopQuizInChat(chatId) {
